@@ -457,19 +457,19 @@ class LocalKeySyncServer {
       </div>
 
       <div class="form-group">
-        <label for="apiKey">API Key (秘钥)</label>
-        <input type="password" id="apiKey" placeholder="请输入或直接粘贴 sk-..." required autocomplete="off" />
-        <div class="hint">秘钥经局域网直接写入手表，不经过第三方中转</div>
-      </div>
-
-      <div class="form-group">
         <label for="baseUrl">接口地址 (Base URL)</label>
-        <input type="text" id="baseUrl" value="https://api.deepseek.com/v1" />
+        <input type="text" id="baseUrl" value="https://api.deepseek.com/v1" readonly required />
       </div>
 
       <div class="form-group">
         <label for="model">模型名称 (Model)</label>
         <input type="text" id="model" value="deepseek-chat" />
+      </div>
+
+      <div class="form-group">
+        <label for="apiKey">API Key (秘钥)</label>
+        <input type="password" id="apiKey" placeholder="请输入或直接粘贴 sk-..." required autocomplete="off" />
+        <div class="hint">秘钥经局域网直接写入手表，不经过第三方中转</div>
       </div>
 
       <button type="submit" id="submitBtn" class="btn-submit">✨ 同步配置至手表</button>
@@ -495,7 +495,9 @@ class LocalKeySyncServer {
     const resultBanner = document.getElementById('resultBanner');
 
     providerSelect.addEventListener('change', (e) => {
+      apiKeyInput.value = '';
       const val = e.target.value;
+      baseUrlInput.readOnly = val !== 'custom';
       const def = providerDefaults[val];
       if (def) {
         baseUrlInput.value = def.baseUrl;
@@ -503,9 +505,17 @@ class LocalKeySyncServer {
       }
     });
 
+    baseUrlInput.addEventListener('input', () => {
+      apiKeyInput.value = '';
+    });
+
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const apiKey = apiKeyInput.value.trim();
+      if (providerSelect.value === 'custom' && !baseUrlInput.value.trim()) {
+        showError('请先填写自定义接口地址');
+        return;
+      }
       if (!apiKey) {
         showError('请填写 API Key');
         return;

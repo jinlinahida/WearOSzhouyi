@@ -54,6 +54,8 @@ class DefaultHttpUrlConnectionTransport : AiHttpTransport {
     ): AiHttpTransport.HttpResponse {
         val targetUrl = URL(url)
         val conn = targetUrl.openConnection() as HttpURLConnection
+        // A bearer credential is only authorized for the configured endpoint.
+        conn.instanceFollowRedirects = false
         conn.requestMethod = "POST"
         conn.connectTimeout = connectTimeoutMs
         conn.readTimeout = readTimeoutMs

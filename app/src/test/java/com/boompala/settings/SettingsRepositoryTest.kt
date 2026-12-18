@@ -1,6 +1,8 @@
 package com.boompala.settings
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -226,20 +228,86 @@ class SettingsRepositoryTest {
         repository.setAiConfig(
             provider = AiProvider.OPENAI,
             apiKey = "sk-test-key-123456",
-            customBaseUrl = "https://custom.endpoint.com",
-            customModel = "gpt-4o",
         )
 
         val updated = repository.settings.first()
         assertEquals(AiNetworkMode.ONLINE, updated.aiNetworkMode)
         assertEquals(AiProvider.OPENAI, updated.aiProvider)
         assertEquals("sk-test-key-123456", updated.aiApiKey)
-        assertEquals("https://custom.endpoint.com", updated.aiCustomBaseUrl)
-        assertEquals("gpt-4o", updated.aiCustomModel)
+        assertEquals(AiProvider.OPENAI.defaultBaseUrl, updated.effectiveAiBaseUrl)
+        assertEquals(AiProvider.OPENAI.defaultModel, updated.effectiveAiModel)
 
         repository.clearAiApiKey()
         val cleared = repository.settings.first()
         assertEquals("", cleared.aiApiKey)
         assertEquals(AiNetworkMode.ONLINE, cleared.aiNetworkMode)
+    }
+
+    @Test
+    fun `switching providers only resolves the selected credential`() = runBlocking {
+        val store = PreferenceDataStoreFactory.create(scope = dataStoreScope, produceFile = { dataStoreFile })
+        val repository = SettingsRepository(store)
+
+        repository.setAiConfig(AiProvider.DEEPSEEK, "fixture-deepseek")
+        repository.setAiProvider(AiProvider.OPENAI)
+        assertFalse(repository.settings.first().isAiConfigured)
+        assertEquals("", repository.settings.first().maskedApiKey())
+
+        repository.setAiConfig(AiProvider.OPENAI, "fixture-openai")
+        repository.setAiProvider(AiProvider.DEEPSEEK)
+        assertEquals("fixture-deepseek", repository.settings.first().aiApiKey)
+        repository.setAiProvider(AiProvider.OPENAI)
+        assertEquals("fixture-openai", repository.settings.first().aiApiKey)
+        repository.clearAiApiKey()
+        assertFalse(repository.settings.first().isAiConfigured)
+        repository.setAiProvider(AiProvider.DEEPSEEK)
+        assertEquals("fixture-deepseek", repository.settings.first().aiApiKey)
+    }
+
+    @Test
+    fun `custom credentials stay with the configured request endpoint and survive switching providers`() = runBlocking {
+        val store = PreferenceDataStoreFactory.create(scope = dataStoreScope, produceFile = { dataStoreFile })
+        val repository = SettingsRepository(store)
+        val customUrl = stringPreferencesKey("ai_custom_base_url")
+
+        repository.setAiConfig(AiProvider.CUSTOM, "fixture-a", "https://a.example.test/v1/", "model-a")
+        repository.setAiConfig(AiProvider.OPENAI, "fixture-openai", "https://ignored.example.test", "ignored")
+        repository.setAiProvider(AiProvider.CUSTOM)
+        val restored = repository.settings.first()
+        assertEquals("fixture-a", restored.aiApiKey)
+        assertEquals("https://a.example.test/v1/", restored.effectiveAiBaseUrl)
+        assertEquals("model-a", restored.effectiveAiModel)
+
+        store.edit { it[customUrl] = "https://a.example.test/v1/chat/completions" }
+        assertEquals("fixture-a", repository.settings.first().aiApiKey)
+        store.edit { it[customUrl] = "https://a.example.test/other/v1" }
+        assertFalse(repository.settings.first().isAiConfigured)
+        store.edit { it[customUrl] = "https://b.example.test/v1" }
+        assertFalse(repository.settings.first().isAiConfigured)
+        repository.setAiConfig(AiProvider.CUSTOM, "fixture-b", "https://b.example.test/v1", "model-b")
+        assertEquals("fixture-b", repository.settings.first().aiApiKey)
+        store.edit { it[customUrl] = "https://a.example.test/v1" }
+        assertEquals("fixture-a", repository.settings.first().aiApiKey)
+    }
+
+    @Test
+    fun `legacy unbound key is never read as configured and reset clears every scoped key`() = runBlocking {
+        val store = PreferenceDataStoreFactory.create(scope = dataStoreScope, produceFile = { dataStoreFile })
+        val repository = SettingsRepository(store)
+        val legacy = stringPreferencesKey("ai_api_key")
+        store.edit {
+            it[legacy] = "fixture-legacy"
+            it[stringPreferencesKey("ai_provider")] = AiProvider.OPENAI.id
+        }
+        assertFalse(repository.settings.first().isAiConfigured)
+        repository.setAiProvider(AiProvider.DEEPSEEK)
+        assertEquals(null, store.data.first()[legacy])
+        assertFalse(repository.settings.first().isAiConfigured)
+
+        repository.setAiConfig(AiProvider.DEEPSEEK, "fixture-deepseek")
+        repository.setAiConfig(AiProvider.CUSTOM, "fixture-custom", "https://custom.example.test/v1", "model")
+        repository.resetAllPreferences()
+        assertTrue(store.data.first().asMap().keys.none { it.name.startsWith("ai_scoped_key_v1_") })
+        assertFalse(repository.settings.first().isAiConfigured)
     }
 }

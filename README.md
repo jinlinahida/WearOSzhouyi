@@ -82,6 +82,8 @@ SQLite（`boompa_archives.db`）保存**不可变结构化快照**，覆盖六�
 
 **密钥安全**：API Key 一律经 Android Keystore `AES/GCM/NoPadding` 256-bit 硬件加密存储（`KeyStoreCrypto`），禁止明文落盘、禁止写入日志与普通偏好字段；界面仅展示掩码。
 
+密钥按供应商与实际请求端点保存；切换到未配置的供应商或自定义地址后，须先为该端点录入密钥。旧版共用密钥没有可靠的归属记录，升级后不会自动使用，请在「设置 → SI → 扫码同步」为需要的供应商重新配置。本地排盘不受影响。
+
 权限清单（`app/src/main/AndroidManifest.xml`）：
 
 | 权限 | 用途 |

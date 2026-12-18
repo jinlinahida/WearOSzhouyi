@@ -11,8 +11,11 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.boompala.engine.ai.OpenAiUrlNormalizer
 import com.boompala.engine.bazi.BaziGender
 import java.io.IOException
+import java.security.MessageDigest
+import java.util.Base64
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
@@ -60,11 +63,11 @@ class SettingsRepository(
                 aiProvider = preferences[AI_PROVIDER_KEY]?.let { AiProvider.fromId(it) } ?: AiProvider.DEEPSEEK,
                 aiCustomBaseUrl = preferences[AI_CUSTOM_BASE_URL_KEY].orEmpty(),
                 aiCustomModel = preferences[AI_CUSTOM_MODEL_KEY].orEmpty(),
-                aiApiKey = KeyStoreCrypto.decrypt(preferences[AI_API_KEY_KEY].orEmpty()),
+                aiApiKey = readScopedAiKey(preferences),
             )
         }
 
-    suspend fun update(transform: (AppSettings) -> AppSettings) {
+    private suspend fun update(clearAllAiKeys: Boolean = false, transform: (AppSettings) -> AppSettings) {
         dataStore.edit { preferences ->
             val current = AppSettings(
                 screenMode = preferences[SCREEN_MODE_KEY].toEnumOrDefault(ScreenMode.AUTO),
@@ -91,7 +94,6 @@ class SettingsRepository(
                 aiProvider = preferences[AI_PROVIDER_KEY]?.let { AiProvider.fromId(it) } ?: AiProvider.DEEPSEEK,
                 aiCustomBaseUrl = preferences[AI_CUSTOM_BASE_URL_KEY].orEmpty(),
                 aiCustomModel = preferences[AI_CUSTOM_MODEL_KEY].orEmpty(),
-                aiApiKey = KeyStoreCrypto.decrypt(preferences[AI_API_KEY_KEY].orEmpty()),
             )
             val next = transform(current)
             preferences[SCREEN_MODE_KEY] = next.screenMode.name
@@ -109,10 +111,12 @@ class SettingsRepository(
             preferences[AI_PROVIDER_KEY] = next.aiProvider.id
             preferences[AI_CUSTOM_BASE_URL_KEY] = next.aiCustomBaseUrl
             preferences[AI_CUSTOM_MODEL_KEY] = next.aiCustomModel
-            if (next.aiApiKey.isNotBlank()) {
-                preferences[AI_API_KEY_KEY] = KeyStoreCrypto.encrypt(next.aiApiKey)
-            } else {
-                preferences.remove(AI_API_KEY_KEY)
+            // The legacy shared key has no trustworthy owner. Never migrate it to the selected provider.
+            preferences.remove(LEGACY_AI_API_KEY)
+            if (clearAllAiKeys) {
+                preferences.asMap().keys
+                    .filter { it.name.startsWith(AI_SCOPED_KEY_PREFIX) }
+                    .forEach { preferences.remove(it) }
             }
             if (next.userBirthDate != null) {
                 preferences[USER_BIRTH_DATE_KEY] = next.userBirthDate
@@ -260,22 +264,36 @@ class SettingsRepository(
         customBaseUrl: String = "",
         customModel: String = "",
     ) {
-        update {
-            it.copy(
-                aiProvider = provider,
-                aiApiKey = apiKey.trim(),
-                aiCustomBaseUrl = customBaseUrl.trim(),
-                aiCustomModel = customModel.trim(),
-            )
+        val baseUrl = customBaseUrl.trim()
+        val key = scopedAiKey(provider, baseUrl) ?: return
+        val trimmedKey = apiKey.trim()
+        dataStore.edit { preferences ->
+            preferences.remove(LEGACY_AI_API_KEY)
+            preferences[AI_PROVIDER_KEY] = provider.id
+            if (provider == AiProvider.CUSTOM) {
+                preferences[AI_CUSTOM_BASE_URL_KEY] = baseUrl
+                preferences[AI_CUSTOM_MODEL_KEY] = customModel.trim()
+            }
+            if (trimmedKey.isEmpty()) {
+                preferences.remove(key)
+            } else {
+                preferences[key] = KeyStoreCrypto.encrypt(trimmedKey)
+            }
         }
     }
 
     suspend fun clearAiApiKey() {
-        update { it.copy(aiApiKey = "") }
+        dataStore.edit { preferences ->
+            preferences.remove(LEGACY_AI_API_KEY)
+            val provider = preferences[AI_PROVIDER_KEY]?.let { AiProvider.fromId(it) } ?: AiProvider.DEEPSEEK
+            scopedAiKey(provider, preferences[AI_CUSTOM_BASE_URL_KEY].orEmpty())?.let {
+                preferences.remove(it)
+            }
+        }
     }
 
     suspend fun resetAllPreferences() {
-        update { current ->
+        update(clearAllAiKeys = true) { current ->
             AppSettings(
                 userBirthDate = current.userBirthDate,
                 userBirthHour = current.userBirthHour,
@@ -327,7 +345,22 @@ class SettingsRepository(
         val AI_PROVIDER_KEY = stringPreferencesKey("ai_provider")
         val AI_CUSTOM_BASE_URL_KEY = stringPreferencesKey("ai_custom_base_url")
         val AI_CUSTOM_MODEL_KEY = stringPreferencesKey("ai_custom_model")
-        val AI_API_KEY_KEY = stringPreferencesKey("ai_api_key")
+        val LEGACY_AI_API_KEY = stringPreferencesKey("ai_api_key")
+        const val AI_SCOPED_KEY_PREFIX = "ai_scoped_key_v1_"
+
+        fun scopedAiKey(provider: AiProvider, customBaseUrl: String): Preferences.Key<String>? {
+            val baseUrl = if (provider == AiProvider.CUSTOM) customBaseUrl else provider.defaultBaseUrl
+            val endpoint = OpenAiUrlNormalizer.normalize(baseUrl).takeIf(String::isNotBlank) ?: return null
+            val digest = MessageDigest.getInstance("SHA-256").digest(endpoint.toByteArray(Charsets.UTF_8))
+            val endpointId = Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+            return stringPreferencesKey("$AI_SCOPED_KEY_PREFIX${provider.id}_$endpointId")
+        }
+
+        fun readScopedAiKey(preferences: Preferences): String {
+            val provider = preferences[AI_PROVIDER_KEY]?.let { AiProvider.fromId(it) } ?: AiProvider.DEEPSEEK
+            val key = scopedAiKey(provider, preferences[AI_CUSTOM_BASE_URL_KEY].orEmpty()) ?: return ""
+            return KeyStoreCrypto.decrypt(preferences[key].orEmpty())
+        }
 
         inline fun <reified T : Enum<T>> String?.toEnumOrDefault(default: T): T =
             runCatching { enumValueOf<T>(this.orEmpty()) }.getOrDefault(default)
