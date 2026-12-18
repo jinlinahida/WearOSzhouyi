@@ -5,13 +5,13 @@ import kotlin.math.*
 
 /**
  * Pure Kotlin astronomical & astrological engine for computing Western Natal Charts.
- * Based on the Paul Schlyter analytical planetary equations (VSOP-derived perturbation model).
- * Runs 100% offline with zero external dependencies and sub-arcminute accuracy.
+ * Uses Paul Schlyter's low-precision orbital elements; it is not a precision ephemeris.
  */
 object WesternAstrologyEngine {
 
     private const val RAD = PI / 180.0
     private const val DEG = 180.0 / PI
+    private val ORBITAL_EPOCH = LocalDate.of(1999, 12, 31)
 
     /**
      * Calculates the complete Western Natal Chart.
@@ -35,8 +35,9 @@ object WesternAstrologyEngine {
         val localDecimalHour = sampleHour + (birthMinute / 60.0)
         val utcDecimalHour = localDecimalHour - timeZoneOffsetHours
 
-        // Days since J2000.0 (2000-01-01 12:00 UTC)
-        val d = daysSinceJ2000(birthDate.year, birthDate.monthValue, birthDate.dayOfMonth, utcDecimalHour)
+        // Schlyter's epoch is 1999-12-31 00:00 UTC (2000 Jan 0.0).
+        // Fractional UTC hours may be negative or >= 24; the epoch-day sum handles rollover.
+        val d = (birthDate.toEpochDay() - ORBITAL_EPOCH.toEpochDay()) + utcDecimalHour / 24.0
 
         // 1. Sun
         val sunLon = calculateSunLongitude(d)
@@ -48,7 +49,7 @@ object WesternAstrologyEngine {
 
         // 3. Ascendant
         val ascendantPlacement = if (birthHour != null) {
-            val ascLon = calculateAscendant(d, utcDecimalHour, longitudeDeg, latitudeDeg)
+            val ascLon = calculateAscendant(d, longitudeDeg, latitudeDeg)
             val (ascSign, ascDeg) = ZodiacSign.fromEclipticLongitude(ascLon)
             PlanetPlacement(CelestialBody.ASCENDANT, ascSign, ascDeg, 1)
         } else {
@@ -64,13 +65,13 @@ object WesternAstrologyEngine {
         val moonPlacement = PlanetPlacement(CelestialBody.MOON, moonSign, moonDeg, wholeSignHouse(moonSign))
 
         // 4. Planets
-        val sunHelio = heliocentricEarth(d)
+        val sunGeocentric = geocentricSun(d)
         val planets = listOf(
-            calculateMercury(d, sunHelio, ::wholeSignHouse),
-            calculateVenus(d, sunHelio, ::wholeSignHouse),
-            calculateMars(d, sunHelio, ::wholeSignHouse),
-            calculateJupiter(d, sunHelio, ::wholeSignHouse),
-            calculateSaturn(d, sunHelio, ::wholeSignHouse),
+            calculateMercury(d, sunGeocentric, ::wholeSignHouse),
+            calculateVenus(d, sunGeocentric, ::wholeSignHouse),
+            calculateMars(d, sunGeocentric, ::wholeSignHouse),
+            calculateJupiter(d, sunGeocentric, ::wholeSignHouse),
+            calculateSaturn(d, sunGeocentric, ::wholeSignHouse),
         )
 
         // 5. Element balance (Sun, Moon, Ascendant + 5 planets = 7 or 8 points)
@@ -102,11 +103,6 @@ object WesternAstrologyEngine {
         )
     }
 
-    private fun daysSinceJ2000(year: Int, month: Int, day: Int, utcHour: Double): Double {
-        return 367.0 * year - (7.0 * (year + (month + 9) / 12)) / 4.0 +
-                (275.0 * month) / 9.0 + day - 730530.0 + utcHour / 24.0
-    }
-
     private fun rev(x: Double): Double {
         var rv = x % 360.0
         if (rv < 0) rv += 360.0
@@ -127,7 +123,8 @@ object WesternAstrologyEngine {
         return rev(v + w)
     }
 
-    private fun heliocentricEarth(d: Double): DoubleArray {
+    // These orbital elements describe the Sun as seen from Earth, not Earth from the Sun.
+    private fun geocentricSun(d: Double): DoubleArray {
         val w = 282.9404 + 4.70935E-5 * d
         val a = 1.000000
         val e = 0.016709 - 1.151E-9 * d
@@ -185,23 +182,26 @@ object WesternAstrologyEngine {
 
     private fun calculateAscendant(
         d: Double,
-        utcHour: Double,
         longitudeDeg: Double,
         latitudeDeg: Double,
     ): Double {
-        val gmst0 = rev(280.46061837 + 360.98564736629 * (d - utcHour / 24.0))
-        val gmst = rev(gmst0 + 15.04107 * utcHour)
+        // GMST uses J2000.0 (2000-01-01 12:00 UTC), 1.5 days after the orbital epoch.
+        val j2000Days = d - 1.5
+        val t = j2000Days / 36525.0
+        val gmst = rev(280.46061837 + 360.98564736629 * j2000Days +
+            0.000387933 * t * t - t * t * t / 38710000.0)
         val lst = rev(gmst + longitudeDeg)
         val ramc = lst * RAD
         val eps = (23.4393 - 3.563E-7 * d) * RAD
         val latRad = latitudeDeg * RAD
 
-        val y = -cos(ramc)
-        val x = sin(ramc) * cos(eps) + tan(latRad) * sin(eps)
+        // The eastern intersection is the ascendant; the opposite point is the descendant.
+        val y = cos(ramc)
+        val x = -(sin(ramc) * cos(eps) + tan(latRad) * sin(eps))
         return rev(atan2(y, x) * DEG)
     }
 
-    private fun calculateMercury(d: Double, earthHelio: DoubleArray, houseFunc: (ZodiacSign) -> Int): PlanetPlacement {
+    private fun calculateMercury(d: Double, sunGeocentric: DoubleArray, houseFunc: (ZodiacSign) -> Int): PlanetPlacement {
         val lon = computePlanetGeocentricLon(
             d = d,
             n0 = 48.3313, nDot = 3.24587E-5,
@@ -210,13 +210,13 @@ object WesternAstrologyEngine {
             a0 = 0.387098, aDot = 0.0,
             e0 = 0.205635, eDot = 5.59E-10,
             m0 = 168.6562, mDot = 4.0923344368,
-            earthHelio = earthHelio,
+            sunGeocentric = sunGeocentric,
         )
         val (sign, deg) = ZodiacSign.fromEclipticLongitude(lon)
         return PlanetPlacement(CelestialBody.MERCURY, sign, deg, houseFunc(sign))
     }
 
-    private fun calculateVenus(d: Double, earthHelio: DoubleArray, houseFunc: (ZodiacSign) -> Int): PlanetPlacement {
+    private fun calculateVenus(d: Double, sunGeocentric: DoubleArray, houseFunc: (ZodiacSign) -> Int): PlanetPlacement {
         val lon = computePlanetGeocentricLon(
             d = d,
             n0 = 76.6799, nDot = 2.46590E-5,
@@ -225,13 +225,13 @@ object WesternAstrologyEngine {
             a0 = 0.723330, aDot = 0.0,
             e0 = 0.006773, eDot = -1.302E-9,
             m0 = 48.0052, mDot = 1.6021302244,
-            earthHelio = earthHelio,
+            sunGeocentric = sunGeocentric,
         )
         val (sign, deg) = ZodiacSign.fromEclipticLongitude(lon)
         return PlanetPlacement(CelestialBody.VENUS, sign, deg, houseFunc(sign))
     }
 
-    private fun calculateMars(d: Double, earthHelio: DoubleArray, houseFunc: (ZodiacSign) -> Int): PlanetPlacement {
+    private fun calculateMars(d: Double, sunGeocentric: DoubleArray, houseFunc: (ZodiacSign) -> Int): PlanetPlacement {
         val lon = computePlanetGeocentricLon(
             d = d,
             n0 = 49.5574, nDot = 2.11081E-5,
@@ -240,13 +240,13 @@ object WesternAstrologyEngine {
             a0 = 1.523688, aDot = 0.0,
             e0 = 0.093405, eDot = 2.516E-9,
             m0 = 18.6021, mDot = 0.5240207766,
-            earthHelio = earthHelio,
+            sunGeocentric = sunGeocentric,
         )
         val (sign, deg) = ZodiacSign.fromEclipticLongitude(lon)
         return PlanetPlacement(CelestialBody.MARS, sign, deg, houseFunc(sign))
     }
 
-    private fun calculateJupiter(d: Double, earthHelio: DoubleArray, houseFunc: (ZodiacSign) -> Int): PlanetPlacement {
+    private fun calculateJupiter(d: Double, sunGeocentric: DoubleArray, houseFunc: (ZodiacSign) -> Int): PlanetPlacement {
         val lon = computePlanetGeocentricLon(
             d = d,
             n0 = 100.4542, nDot = 2.76854E-5,
@@ -255,13 +255,13 @@ object WesternAstrologyEngine {
             a0 = 5.20256, aDot = 0.0,
             e0 = 0.048498, eDot = 4.469E-9,
             m0 = 19.8950, mDot = 0.0830853001,
-            earthHelio = earthHelio,
+            sunGeocentric = sunGeocentric,
         )
         val (sign, deg) = ZodiacSign.fromEclipticLongitude(lon)
         return PlanetPlacement(CelestialBody.JUPITER, sign, deg, houseFunc(sign))
     }
 
-    private fun calculateSaturn(d: Double, earthHelio: DoubleArray, houseFunc: (ZodiacSign) -> Int): PlanetPlacement {
+    private fun calculateSaturn(d: Double, sunGeocentric: DoubleArray, houseFunc: (ZodiacSign) -> Int): PlanetPlacement {
         val lon = computePlanetGeocentricLon(
             d = d,
             n0 = 113.6634, nDot = 2.38980E-5,
@@ -270,7 +270,7 @@ object WesternAstrologyEngine {
             a0 = 9.55475, aDot = 0.0,
             e0 = 0.055549, eDot = -9.499E-9,
             m0 = 316.9670, mDot = 0.0334442282,
-            earthHelio = earthHelio,
+            sunGeocentric = sunGeocentric,
         )
         val (sign, deg) = ZodiacSign.fromEclipticLongitude(lon)
         return PlanetPlacement(CelestialBody.SATURN, sign, deg, houseFunc(sign))
@@ -284,7 +284,7 @@ object WesternAstrologyEngine {
         a0: Double, aDot: Double,
         e0: Double, eDot: Double,
         m0: Double, mDot: Double,
-        earthHelio: DoubleArray,
+        sunGeocentric: DoubleArray,
     ): Double {
         val n = rev(n0 + nDot * d)
         val i = i0 + iDot * d
@@ -308,8 +308,8 @@ object WesternAstrologyEngine {
         val xh = r * (cos(nRad) * cos(vwRad) - sin(nRad) * sin(vwRad) * cos(iRad))
         val yh = r * (sin(nRad) * cos(vwRad) + cos(nRad) * sin(vwRad) * cos(iRad))
 
-        val xgeo = xh - earthHelio[0]
-        val ygeo = yh - earthHelio[1]
+        val xgeo = xh + sunGeocentric[0]
+        val ygeo = yh + sunGeocentric[1]
         return rev(atan2(ygeo, xgeo) * DEG)
     }
 }

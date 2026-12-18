@@ -131,6 +131,7 @@ data class AppSettings(
     val aiCustomBaseUrl: String = "",
     val aiCustomModel: String = "",
     val aiApiKey: String = "",
+    val isAiCredentialUnavailable: Boolean = false,
 ) {
     companion object {
         val DEFAULT = AppSettings()

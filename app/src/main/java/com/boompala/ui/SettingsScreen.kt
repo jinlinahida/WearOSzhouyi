@@ -284,7 +284,12 @@ fun SettingsScreen(
                             if (settings.isAiConfigured) {
                                 "${settings.aiProvider.displayName} · ${settings.maskedApiKey()}"
                             } else {
-                                "${settings.aiProvider.displayName} · ${stringResource(R.string.settings_ai_key_not_set)}"
+                                val keyStatus = if (settings.isAiCredentialUnavailable) {
+                                    R.string.settings_ai_key_unavailable
+                                } else {
+                                    R.string.settings_ai_key_not_set
+                                }
+                                "${settings.aiProvider.displayName} · ${stringResource(keyStatus)}"
                             }
                         }
                     }
@@ -1741,6 +1746,8 @@ fun SettingsScreen(
                             )
                             val keyDisplay = if (settings.isAiConfigured) {
                                 stringResource(R.string.settings_ai_key_configured, settings.maskedApiKey())
+                            } else if (settings.isAiCredentialUnavailable) {
+                                stringResource(R.string.settings_ai_key_unavailable)
                             } else {
                                 stringResource(R.string.settings_ai_key_not_set)
                             }
@@ -1799,7 +1806,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    if (settings.isAiConfigured) {
+                    if (settings.isAiConfigured || settings.isAiCredentialUnavailable) {
                         item(key = "ai-clear-action") {
                             val clearInteraction = remember { MutableInteractionSource() }
                             BoompalaCardButton(

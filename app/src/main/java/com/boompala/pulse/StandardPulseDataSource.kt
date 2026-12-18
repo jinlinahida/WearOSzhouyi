@@ -7,12 +7,16 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.boompala.engine.pulse.ElgendiPeakDetector
 import com.boompala.engine.pulse.PpgButterworthFilter
 import com.boompala.engine.pulse.PulseFeatureExtractor
 import com.boompala.engine.pulse.TcmPulseClassifier
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,8 +65,11 @@ class StandardPulseDataSource(
     private val bpmRecords = mutableListOf<Double>()
     private val accuracyRecords = mutableListOf<Int>()
 
-    @Volatile
-    private var isOffBody: Boolean = false
+    // UI start/stop, the collection loop, and all sensor callbacks run on the main looper.
+    private val sensorHandler = Handler(Looper.getMainLooper())
+    private var wristGate: PulseWristGate? = null
+    private var hasWearDetector = false
+    private var biometricListenersRegistered = false
 
     @Volatile
     private var currentInstantBpm: Double? = null
@@ -99,12 +106,244 @@ class StandardPulseDataSource(
         }
 
         _state.value = PulseSensorState.Preparing
+        resetSamples()
+        val hasPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.BODY_SENSORS,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPermission) {
+            _state.value = PulseSensorState.Error(reason = "permission_denied")
+            return
+        }
+
+        hasWearDetector = register(offBodySensor, SensorManager.SENSOR_DELAY_NORMAL)
+        // Without a wrist detector, HR runs only as a contact probe until contact is confirmed.
+        if (!hasWearDetector && !register(heartRateSensor)) {
+            releaseListeners()
+            _state.value = PulseSensorState.Error(reason = "sensor_unsupported")
+            return
+        }
+        val gate = PulseWristGate(hasWearDetector)
+        wristGate = gate
+
+        job = scope.launch(Dispatchers.Main.immediate) {
+            try {
+                val totalMillis = durationSeconds * 1000L
+                val frameIntervalMs = 40L // ~25fps 走带
+                val totalSteps = (totalMillis / frameIntervalMs).toInt().coerceAtLeast(1)
+
+                val waveLength = 28
+                val waveBuffer = FloatArray(waveLength) { 0.2f }
+                val recordedWaveform = ArrayList<Float>(totalSteps)
+
+                var elapsedMs = 0L
+                var initialGraceElapsedMs = 0L
+                var notWornDurationMs = 0L
+                var wasEligible = false
+
+                while (isActive && (elapsedMs < totalMillis || gate.restartPending || !gate.maySample)) {
+                    // Never stitch samples or beat intervals across two wrist-contact segments.
+                    val restarted = gate.consumeRestart()
+                    if (restarted) {
+                        elapsedMs = 0L
+                        initialGraceElapsedMs = 0L
+                        waveBuffer.fill(0.2f)
+                        recordedWaveform.clear()
+                    }
+                    if (gate.maySample && (!wasEligible || restarted)) {
+                        notWornDurationMs = 0L
+                    }
+                    wasEligible = gate.maySample
+                    if (!wasEligible) {
+                        notWornDurationMs += frameIntervalMs
+                        if (notWornDurationMs >= 15000L) {
+                            _state.value = PulseSensorState.Error(
+                                reason = "wear_timeout",
+                                canFallback = false,
+                            )
+                            break
+                        }
+                        _state.value = PulseSensorState.NotWorn
+                        delay(frameIntervalMs)
+                        continue
+                    }
+
+                    // 2. 初始寻脉阶段：若前 4 秒未收到任何真实脉搏信号
+                    if (beatTimestampsNanos.isEmpty() && bpmRecords.isEmpty() && rawPpgSamples.isEmpty()) {
+                        initialGraceElapsedMs += frameIntervalMs
+                        notWornDurationMs += frameIntervalMs
+                        if (notWornDurationMs >= 15000L) {
+                            _state.value = PulseSensorState.Error(
+                                reason = "wear_timeout",
+                                canFallback = false,
+                            )
+                            break
+                        }
+                        if (initialGraceElapsedMs > 4000L) {
+                            _state.value = PulseSensorState.NotWorn
+                        } else {
+                            _state.value = PulseSensorState.Preparing
+                        }
+                        delay(frameIntervalMs)
+                        continue
+                    }
+
+                    // 恢复接触或已感应到脉搏，重置未佩戴计时
+                    notWornDurationMs = 0L
+
+                    // 3. 正常测量走带
+                    elapsedMs += frameIntervalMs
+                    val progress = (elapsedMs.toFloat() / totalMillis.toFloat()).coerceIn(0f, 1f)
+
+                    val baseLine = 0.20f
+                    var sampleValue = baseLine
+                    var isPeakNow = false
+
+                    if (_isRawPpg && rawPpgSamples.isNotEmpty()) {
+                        // 模式 A：真实 PPG 光电采样流归一化
+                        val sampleVal: Double
+                        synchronized(rawPpgSamples) {
+                            val window = if (rawPpgSamples.size > 75) rawPpgSamples.takeLast(75) else rawPpgSamples
+                            val minV = window.minOrNull() ?: 0.0
+                            val maxV = window.maxOrNull() ?: 1.0
+                            val range = (maxV - minV).coerceAtLeast(1e-4)
+                            sampleVal = ((rawPpgSamples.last() - minV) / range).coerceIn(0.08, 0.95)
+                        }
+                        sampleValue = sampleVal.toFloat()
+                        isPeakNow = sampleValue > 0.88f
+                    } else if (pulsePacketPhase < 1.0f) {
+                        // 模式 B：纯硬件逐搏驱动的确定性响应包（无任何随机正弦调制）
+                        val oldP = pulsePacketPhase
+                        val rTime = activeRiseTime
+                        val peakH = activePeakHeight
+                        val notchD = activeNotchDepth
+                        val dicroH = activeDicroticHeight
+
+                        sampleValue = when {
+                            oldP < rTime -> baseLine + (oldP / rTime) * (peakH - baseLine) // 主波升支
+                            oldP < (rTime + 0.22f) -> peakH - ((oldP - rTime) / 0.22f) * (peakH - notchD) // 降中峡
+                            oldP < (rTime + 0.42f) -> notchD + ((oldP - rTime - 0.22f) / 0.20f) * (dicroH - notchD) // 重搏波
+                            else -> {
+                                val remainFraction = ((oldP - rTime - 0.42f) / (1.0f - rTime - 0.42f).coerceAtLeast(0.1f)).coerceIn(0f, 1f)
+                                dicroH - remainFraction * (dicroH - baseLine) // 舒张末期回落
+                            }
+                        }.coerceIn(0.15f, 0.98f)
+
+                        // 波包展开周期严格由真实心搏间期 IBI 决定
+                        val packetDurationMs = currentIbiMs.toFloat().coerceIn(300f, 1800f)
+                        val phaseStep = (frameIntervalMs / packetDurationMs) * 1.8f
+                        val newP = oldP + phaseStep
+
+                        // 区间穿越判定波峰顶点
+                        if (oldP < rTime && newP >= rTime) {
+                            isPeakNow = true
+                        }
+
+                        pulsePacketPhase = newP
+                    }
+
+                    // 移位缓冲区与整段波形记录
+                    for (j in 0 until waveLength - 1) {
+                        waveBuffer[j] = waveBuffer[j + 1]
+                    }
+                    waveBuffer[waveLength - 1] = sampleValue
+                    recordedWaveform.add(sampleValue)
+
+                    _state.value = PulseSensorState.Measuring(
+                        progress = progress,
+                        wavePoints = waveBuffer.toList(),
+                        currentBpm = currentInstantBpm,
+                        isPeakNow = isPeakNow,
+                    )
+
+                    delay(frameIntervalMs)
+                }
+
+                // Freeze acquisition before analysis, including during the UI transition.
+                releaseListeners()
+                if (isActive && elapsedMs >= totalMillis && gate.maySample &&
+                    !gate.restartPending && _state.value !is PulseSensorState.Error
+                ) {
+                    _state.value = PulseSensorState.Analyzing
+                    delay(400) // 视觉过渡
+
+                    val metrics = if (_isRawPpg && rawPpgSamples.size >= 50) {
+                        val sampleArray = synchronized(rawPpgSamples) { rawPpgSamples.toDoubleArray() }
+                        val peaks = ElgendiPeakDetector.findPeaks(sampleArray, sampleRateHz = 25.0)
+                        PulseFeatureExtractor.extract(
+                            signal = sampleArray,
+                            peaks = peaks,
+                            sampleRateHz = 25.0,
+                            isRawPpg = true,
+                        )
+                    } else {
+                        PulseFeatureExtractor.extractFromBeatSeries(
+                            beatTimestamps = beatTimestampsNanos.toList(),
+                            bpmRecords = bpmRecords.toList(),
+                            accuracyRecords = accuracyRecords.toList(),
+                            durationSeconds = durationSeconds,
+                        )
+                    }
+
+                    if (!metrics.quality.isReliable) {
+                        _state.value = PulseSensorState.QualityFailed(
+                            reason = metrics.quality.failureReason ?: "有效脉搏信号不足，请保持手腕静止",
+                        )
+                    } else {
+                        val result = TcmPulseClassifier.classify(
+                            metrics = metrics,
+                            hour24 = LocalTime.now().hour,
+                            measuredWaveform = recordedWaveform.toList(),
+                        )
+                        _state.value = PulseSensorState.Completed(result)
+                    }
+                }
+            } finally {
+                // Do not let a cancelled previous session unregister a newly started one.
+                if (wristGate === gate) releaseListeners()
+            }
+        }
+    }
+
+    override fun stop() {
+        releaseListeners()
+        job?.cancel()
+        job = null
+        resetSamples()
+    }
+
+    private fun register(sensor: Sensor?, delay: Int = SensorManager.SENSOR_DELAY_FASTEST): Boolean =
+        sensor != null && runCatching {
+            sensorManager?.registerListener(this, sensor, delay, sensorHandler) == true
+        }.getOrDefault(false)
+
+    private fun startBiometricListeners() {
+        if (biometricListenersRegistered) return
+        biometricListenersRegistered = true
+        register(rawPpgSensor)
+        register(heartBeatSensor)
+        if (hasWearDetector) register(heartRateSensor)
+    }
+
+    private fun stopBiometricListeners() {
+        if (!biometricListenersRegistered) return
+        biometricListenersRegistered = false
+        listOfNotNull(rawPpgSensor, heartBeatSensor, heartRateSensor.takeIf { hasWearDetector })
+            .forEach { sensor -> runCatching { sensorManager?.unregisterListener(this, sensor) } }
+    }
+
+    private fun releaseListeners() {
+        wristGate = null
+        biometricListenersRegistered = false
+        runCatching { sensorManager?.unregisterListener(this) }
+    }
+
+    private fun resetSamples() {
         beatTimestampsNanos.clear()
         bpmRecords.clear()
         accuracyRecords.clear()
         rawPpgSamples.clear()
         _isRawPpg = false
-        isOffBody = false
         currentInstantBpm = null
         currentIbiMs = 800.0
         pulsePacketPhase = 1.0f
@@ -113,217 +352,45 @@ class StandardPulseDataSource(
         activeDicroticHeight = 0.54f
         activeRiseTime = 0.22f
         ppgFilter.reset()
-
-        val hasPermission = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.BODY_SENSORS,
-        ) == PackageManager.PERMISSION_GRANTED
-
-        if (hasPermission && sensorManager != null) {
-            try {
-                if (rawPpgSensor != null) {
-                    sensorManager.registerListener(
-                        this,
-                        rawPpgSensor,
-                        SensorManager.SENSOR_DELAY_FASTEST,
-                    )
-                }
-                if (heartBeatSensor != null) {
-                    sensorManager.registerListener(
-                        this,
-                        heartBeatSensor,
-                        SensorManager.SENSOR_DELAY_FASTEST,
-                    )
-                }
-                if (heartRateSensor != null) {
-                    sensorManager.registerListener(
-                        this,
-                        heartRateSensor,
-                        SensorManager.SENSOR_DELAY_FASTEST,
-                    )
-                }
-                if (offBodySensor != null) {
-                    sensorManager.registerListener(
-                        this,
-                        offBodySensor,
-                        SensorManager.SENSOR_DELAY_NORMAL,
-                    )
-                }
-            } catch (_: Throwable) {
-            }
-        }
-
-        job = scope.launch {
-            val totalMillis = durationSeconds * 1000L
-            val frameIntervalMs = 40L // ~25fps 走带
-            val totalSteps = (totalMillis / frameIntervalMs).toInt().coerceAtLeast(1)
-
-            val waveLength = 28
-            val waveBuffer = FloatArray(waveLength) { 0.2f }
-            val recordedWaveform = ArrayList<Float>(totalSteps)
-
-            var elapsedMs = 0L
-            var initialGraceElapsedMs = 0L
-            var notWornDurationMs = 0L
-
-            while (isActive && elapsedMs < totalMillis) {
-                // 1. 离腕硬拦截与脱腕超时保护
-                if (isOffBody) {
-                    notWornDurationMs += frameIntervalMs
-                    if (notWornDurationMs >= 15000L) {
-                        _state.value = PulseSensorState.Error(
-                            reason = "wear_timeout",
-                            canFallback = false,
-                        )
-                        break
-                    }
-                    _state.value = PulseSensorState.NotWorn
-                    delay(frameIntervalMs)
-                    continue
-                }
-
-                // 2. 初始寻脉阶段：若前 4 秒未收到任何真实脉搏信号
-                if (beatTimestampsNanos.isEmpty() && bpmRecords.isEmpty() && rawPpgSamples.isEmpty()) {
-                    initialGraceElapsedMs += frameIntervalMs
-                    notWornDurationMs += frameIntervalMs
-                    if (notWornDurationMs >= 15000L) {
-                        _state.value = PulseSensorState.Error(
-                            reason = "wear_timeout",
-                            canFallback = false,
-                        )
-                        break
-                    }
-                    if (initialGraceElapsedMs > 4000L) {
-                        _state.value = PulseSensorState.NotWorn
-                    } else {
-                        _state.value = PulseSensorState.Preparing
-                    }
-                    delay(frameIntervalMs)
-                    continue
-                }
-
-                // 恢复接触或已感应到脉搏，重置未佩戴计时
-                notWornDurationMs = 0L
-
-                // 3. 正常测量走带
-                elapsedMs += frameIntervalMs
-                val progress = (elapsedMs.toFloat() / totalMillis.toFloat()).coerceIn(0f, 1f)
-
-                val baseLine = 0.20f
-                var sampleValue = baseLine
-                var isPeakNow = false
-
-                if (_isRawPpg && rawPpgSamples.isNotEmpty()) {
-                    // 模式 A：真实 PPG 光电采样流归一化
-                    val sampleVal: Double
-                    synchronized(rawPpgSamples) {
-                        val window = if (rawPpgSamples.size > 75) rawPpgSamples.takeLast(75) else rawPpgSamples
-                        val minV = window.minOrNull() ?: 0.0
-                        val maxV = window.maxOrNull() ?: 1.0
-                        val range = (maxV - minV).coerceAtLeast(1e-4)
-                        sampleVal = ((rawPpgSamples.last() - minV) / range).coerceIn(0.08, 0.95)
-                    }
-                    sampleValue = sampleVal.toFloat()
-                    isPeakNow = sampleValue > 0.88f
-                } else if (pulsePacketPhase < 1.0f) {
-                    // 模式 B：纯硬件逐搏驱动的确定性响应包（无任何随机正弦调制）
-                    val oldP = pulsePacketPhase
-                    val rTime = activeRiseTime
-                    val peakH = activePeakHeight
-                    val notchD = activeNotchDepth
-                    val dicroH = activeDicroticHeight
-
-                    sampleValue = when {
-                        oldP < rTime -> baseLine + (oldP / rTime) * (peakH - baseLine) // 主波升支
-                        oldP < (rTime + 0.22f) -> peakH - ((oldP - rTime) / 0.22f) * (peakH - notchD) // 降中峡
-                        oldP < (rTime + 0.42f) -> notchD + ((oldP - rTime - 0.22f) / 0.20f) * (dicroH - notchD) // 重搏波
-                        else -> {
-                            val remainFraction = ((oldP - rTime - 0.42f) / (1.0f - rTime - 0.42f).coerceAtLeast(0.1f)).coerceIn(0f, 1f)
-                            dicroH - remainFraction * (dicroH - baseLine) // 舒张末期回落
-                        }
-                    }.coerceIn(0.15f, 0.98f)
-
-                    // 波包展开周期严格由真实心搏间期 IBI 决定
-                    val packetDurationMs = currentIbiMs.toFloat().coerceIn(300f, 1800f)
-                    val phaseStep = (frameIntervalMs / packetDurationMs) * 1.8f
-                    val newP = oldP + phaseStep
-
-                    // 区间穿越判定波峰顶点
-                    if (oldP < rTime && newP >= rTime) {
-                        isPeakNow = true
-                    }
-
-                    pulsePacketPhase = newP
-                }
-
-                // 移位缓冲区与整段波形记录
-                for (j in 0 until waveLength - 1) {
-                    waveBuffer[j] = waveBuffer[j + 1]
-                }
-                waveBuffer[waveLength - 1] = sampleValue
-                recordedWaveform.add(sampleValue)
-
-                _state.value = PulseSensorState.Measuring(
-                    progress = progress,
-                    wavePoints = waveBuffer.toList(),
-                    currentBpm = currentInstantBpm,
-                    isPeakNow = isPeakNow,
-                )
-
-                delay(frameIntervalMs)
-            }
-
-            // 采样结束，执行客观质检与辨证分类
-            if (_state.value !is PulseSensorState.Error) {
-                _state.value = PulseSensorState.Analyzing
-                delay(400) // 视觉过渡
-
-                val metrics = if (_isRawPpg && rawPpgSamples.size >= 50) {
-                    val sampleArray = synchronized(rawPpgSamples) { rawPpgSamples.toDoubleArray() }
-                    val peaks = ElgendiPeakDetector.findPeaks(sampleArray, sampleRateHz = 25.0)
-                    PulseFeatureExtractor.extract(
-                        signal = sampleArray,
-                        peaks = peaks,
-                        sampleRateHz = 25.0,
-                        isRawPpg = true,
-                    )
-                } else {
-                    PulseFeatureExtractor.extractFromBeatSeries(
-                        beatTimestamps = beatTimestampsNanos.toList(),
-                        bpmRecords = bpmRecords.toList(),
-                        accuracyRecords = accuracyRecords.toList(),
-                        durationSeconds = durationSeconds,
-                    )
-                }
-
-                if (!metrics.quality.isReliable) {
-                    _state.value = PulseSensorState.QualityFailed(
-                        reason = metrics.quality.failureReason ?: "有效脉搏信号不足，请保持手腕静止",
-                    )
-                } else {
-                    val result = TcmPulseClassifier.classify(
-                        metrics = metrics,
-                        hour24 = LocalTime.now().hour,
-                        measuredWaveform = recordedWaveform.toList(),
-                    )
-                    _state.value = PulseSensorState.Completed(result)
-                }
-            }
-        }
     }
 
-    override fun stop() {
-        job?.cancel()
-        job = null
-        ppgFilter.reset()
-        try {
-            sensorManager?.unregisterListener(this)
-        } catch (_: Throwable) {
+    private inline fun updateContact(gate: PulseWristGate, update: () -> Unit) {
+        val wasSampling = gate.maySample
+        update()
+        if (wasSampling == gate.maySample) return
+        if (gate.maySample) {
+            startBiometricListeners()
+        } else {
+            stopBiometricListeners()
+            resetSamples()
+            _state.value = PulseSensorState.NotWorn
         }
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
         if (event == null) return
+        val gate = wristGate ?: return
+
+        if (event.sensor.type == Sensor.TYPE_LOW_LATENCY_OFFBODY_DETECT) {
+            val value = event.values.firstOrNull() ?: return
+            if (value == 0f || value == 1f) {
+                updateContact(gate) { gate.wearDetectorChanged(value == 1f, event.timestamp) }
+            }
+            return
+        }
+
+        if (event.sensor.type == Sensor.TYPE_HEART_RATE && !hasWearDetector) {
+            val bpm = event.values.firstOrNull()?.toDouble() ?: return
+            if (event.accuracy == SensorManager.SENSOR_STATUS_NO_CONTACT) {
+                updateContact(gate) { gate.heartRateContactChanged(false, event.timestamp) }
+                return
+            }
+            if (event.accuracy >= SensorManager.SENSOR_STATUS_ACCURACY_LOW && bpm.isFinite() && bpm > 30) {
+                updateContact(gate) { gate.heartRateContactChanged(true, event.timestamp) }
+            }
+        }
+
+        if (!gate.accepts(event.timestamp)) return
 
         if (event.sensor == rawPpgSensor) {
             val sample = event.values.firstOrNull()?.toDouble() ?: return
@@ -336,10 +403,6 @@ class StandardPulseDataSource(
         }
 
         when (event.sensor.type) {
-            Sensor.TYPE_LOW_LATENCY_OFFBODY_DETECT -> {
-                val value = event.values.firstOrNull() ?: 1.0f
-                isOffBody = (value == 0.0f)
-            }
             Sensor.TYPE_HEART_BEAT -> {
                 val confidence = event.values.firstOrNull() ?: 1.0f
                 if (confidence >= 0.5f) {
@@ -358,7 +421,7 @@ class StandardPulseDataSource(
                 val bpm = event.values.firstOrNull()?.toDouble() ?: 0.0
                 val accuracy = event.accuracy
 
-                if (accuracy <= SensorManager.SENSOR_STATUS_NO_CONTACT || bpm <= 30.0) {
+                if (accuracy < SensorManager.SENSOR_STATUS_ACCURACY_LOW || !bpm.isFinite() || bpm <= 30.0) {
                     return
                 }
 
@@ -382,9 +445,11 @@ class StandardPulseDataSource(
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
-        // 当心率传感器指示无接触时自动标记
-        if (sensor?.type == Sensor.TYPE_HEART_RATE && accuracy == SensorManager.SENSOR_STATUS_NO_CONTACT) {
-            isOffBody = true
+        val gate = wristGate ?: return
+        if (!hasWearDetector && sensor?.type == Sensor.TYPE_HEART_RATE &&
+            accuracy == SensorManager.SENSOR_STATUS_NO_CONTACT
+        ) {
+            updateContact(gate) { gate.heartRateContactChanged(false, SystemClock.elapsedRealtimeNanos()) }
         }
     }
 }

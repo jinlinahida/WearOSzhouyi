@@ -265,6 +265,7 @@
     <string name="settings_ai_api_key">API 秘钥</string>
     <string name="settings_ai_key_configured">已配置 · %1$s</string>
     <string name="settings_ai_key_not_set">未配置</string>
+    <string name="settings_ai_key_unavailable">密钥暂不可用（已保留）</string>
     <string name="settings_ai_sync_button">扫码配置</string>
     <string name="settings_ai_sync_desc">手机扫码快速填写秘钥</string>
     <string name="settings_ai_test_button">测试连接</string>

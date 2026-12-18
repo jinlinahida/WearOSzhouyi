@@ -2,6 +2,7 @@ package com.boompala.engine.bone
 
 import com.nlf.calendar.Solar
 import java.time.LocalDate
+import kotlin.math.abs
 
 /**
  * Pure Kotlin engine for Yuan Tiangang Bone Weight Astrology (袁天罡称骨算命).
@@ -75,7 +76,10 @@ object BoneWeightEngine {
         val yearGanzhi = lunar.yearInGanZhiExact
 
         val yWeight = YEAR_WEIGHTS[yearGanzhi] ?: 10
-        val mWeight = MONTH_WEIGHTS.getOrElse(lunar.month.coerceIn(1, 12)) { 8 }
+        // 6tail encodes a leap month as a negative month. Use the corresponding
+        // regular month's weight, while preserving the leap label and lunar day.
+        val monthNumber = abs(lunar.month)
+        val mWeight = if (monthNumber in 1..12) MONTH_WEIGHTS[monthNumber] else 8
         val dWeight = DAY_WEIGHTS.getOrElse(lunar.day.coerceIn(1, 30)) { 10 }
         val hWeight = if (birthHour != null) {
             HOUR_WEIGHTS[hourToBranchIndex(birthHour)]

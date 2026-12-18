@@ -38,6 +38,10 @@ class SettingsRepository(
             }
         }
         .map { preferences ->
+            val provider = preferences[AI_PROVIDER_KEY]?.let { AiProvider.fromId(it) } ?: AiProvider.DEEPSEEK
+            val customBaseUrl = preferences[AI_CUSTOM_BASE_URL_KEY].orEmpty()
+            val storedKey = scopedAiKey(provider, customBaseUrl)?.let { preferences[it] }.orEmpty()
+            val apiKey = KeyStoreCrypto.decrypt(storedKey)
             AppSettings(
                 screenMode = preferences[SCREEN_MODE_KEY].toEnumOrDefault(ScreenMode.AUTO),
                 contentSize = preferences[CONTENT_SIZE_KEY].toEnumOrDefault(ContentSize.STANDARD),
@@ -60,10 +64,11 @@ class SettingsRepository(
                 muyuTotalCount = preferences[MUYU_TOTAL_COUNT_KEY] ?: 0L,
                 scalingListEnabled = preferences[SCALING_LIST_ENABLED_KEY] ?: true,
                 aiNetworkMode = preferences[AI_NETWORK_MODE_KEY].toEnumOrDefault(AiNetworkMode.LOCAL),
-                aiProvider = preferences[AI_PROVIDER_KEY]?.let { AiProvider.fromId(it) } ?: AiProvider.DEEPSEEK,
-                aiCustomBaseUrl = preferences[AI_CUSTOM_BASE_URL_KEY].orEmpty(),
+                aiProvider = provider,
+                aiCustomBaseUrl = customBaseUrl,
                 aiCustomModel = preferences[AI_CUSTOM_MODEL_KEY].orEmpty(),
-                aiApiKey = readScopedAiKey(preferences),
+                aiApiKey = apiKey,
+                isAiCredentialUnavailable = storedKey.isNotBlank() && apiKey.isBlank(),
             )
         }
 
@@ -111,6 +116,7 @@ class SettingsRepository(
             preferences[AI_PROVIDER_KEY] = next.aiProvider.id
             preferences[AI_CUSTOM_BASE_URL_KEY] = next.aiCustomBaseUrl
             preferences[AI_CUSTOM_MODEL_KEY] = next.aiCustomModel
+            // Ordinary preference edits never load, rewrite, or delete scoped ciphertext.
             // The legacy shared key has no trustworthy owner. Never migrate it to the selected provider.
             preferences.remove(LEGACY_AI_API_KEY)
             if (clearAllAiKeys) {
@@ -354,12 +360,6 @@ class SettingsRepository(
             val digest = MessageDigest.getInstance("SHA-256").digest(endpoint.toByteArray(Charsets.UTF_8))
             val endpointId = Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
             return stringPreferencesKey("$AI_SCOPED_KEY_PREFIX${provider.id}_$endpointId")
-        }
-
-        fun readScopedAiKey(preferences: Preferences): String {
-            val provider = preferences[AI_PROVIDER_KEY]?.let { AiProvider.fromId(it) } ?: AiProvider.DEEPSEEK
-            val key = scopedAiKey(provider, preferences[AI_CUSTOM_BASE_URL_KEY].orEmpty()) ?: return ""
-            return KeyStoreCrypto.decrypt(preferences[key].orEmpty())
         }
 
         inline fun <reified T : Enum<T>> String?.toEnumOrDefault(default: T): T =

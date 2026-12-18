@@ -23,4 +23,14 @@ class BoneWeightEngineTest {
         assertTrue(reading.explanationZh.isNotBlank())
         assertTrue(reading.lunarDateText.contains("农历"))
     }
+
+    @Test
+    fun `leap second lunar month uses second month weight and preserves leap label`() {
+        val regular = BoneWeightEngine.calculate(LocalDate.of(2023, 2, 20), 12)
+        val leap = BoneWeightEngine.calculate(LocalDate.of(2023, 3, 22), 12)
+        assertEquals(7, regular.monthWeightQian)
+        assertEquals(regular.monthWeightQian, leap.monthWeightQian)
+        assertEquals(regular.dayWeightQian, leap.dayWeightQian)
+        assertTrue(leap.lunarDateText.contains("闰"))
+    }
 }

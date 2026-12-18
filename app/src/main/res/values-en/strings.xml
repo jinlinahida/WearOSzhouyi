@@ -264,6 +264,7 @@
     <string name="settings_ai_api_key">API Key</string>
     <string name="settings_ai_key_configured">Configured · %1$s</string>
     <string name="settings_ai_key_not_set">Not Configured</string>
+    <string name="settings_ai_key_unavailable">Key unavailable (still saved)</string>
     <string name="settings_ai_sync_button">Scan to Pair</string>
     <string name="settings_ai_sync_desc">Scan on phone to enter API Key easily</string>
     <string name="settings_ai_test_button">Test Connection</string>

@@ -310,4 +310,30 @@ class SettingsRepositoryTest {
         assertTrue(store.data.first().asMap().keys.none { it.name.startsWith("ai_scoped_key_v1_") })
         assertFalse(repository.settings.first().isAiConfigured)
     }
+
+    @Test
+    fun `unreadable scoped ciphertext survives ordinary settings edits`() = runBlocking {
+        val store = PreferenceDataStoreFactory.create(scope = dataStoreScope, produceFile = { dataStoreFile })
+        val repository = SettingsRepository(store)
+        repository.setAiConfig(AiProvider.DEEPSEEK, "fixture-deepseek")
+        val encryptedKey = stringPreferencesKey(store.data.first().asMap().keys.single {
+            it.name.startsWith("ai_scoped_key_v1_")
+        }.name)
+        // A test-only envelope that cannot be decrypted in this test.
+        val unreadable = "enc:v1:AAAA:AAAA"
+        store.edit { it[encryptedKey] = unreadable }
+
+        assertTrue(repository.settings.first().isAiCredentialUnavailable)
+        assertFalse(repository.settings.first().isAiConfigured)
+        repository.setContentSize(ContentSize.LARGE)
+        repository.setAiNetworkMode(AiNetworkMode.ONLINE)
+        repository.setAiProvider(AiProvider.OPENAI)
+        repository.setAiProvider(AiProvider.DEEPSEEK)
+        assertEquals(unreadable, store.data.first()[encryptedKey])
+        assertTrue(repository.settings.first().isAiCredentialUnavailable)
+
+        repository.clearAiApiKey()
+        assertEquals(null, store.data.first()[encryptedKey])
+        assertFalse(repository.settings.first().isAiCredentialUnavailable)
+    }
 }
